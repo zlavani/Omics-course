@@ -1,0 +1,580 @@
+---
+title: 'Single cell RNA sequencing analysis'
+subtitle: |
+ | Computational tools applied to single cell omics
+ | FAIC, Rosario, Argentina
+author: 
+ - Joshua Waterfall, Inserm U1330 and Translational Research Dept, Institut Curie
+date: "2025-10-27"
+output:
+  pdf_document:
+    toc: yes
+  html_document:
+    keep_md: yes
+    number_sections: yes
+    smart: no
+    toc: yes
+    toc_float: yes
+editor_options:
+  chunk_output_type: console
+params:
+  evalcodeblocks: TRUE
+---
+
+
+
+```{js, echo=FALSE}
+$(document).ready(function() {
+
+  $chunks = $('.fold');
+
+  $chunks.each(function () {
+
+    // add button to source code chunks
+    if ( $(this).hasClass('s') ) {
+      $('pre.r', this).prepend("<div class=\"showopt\">Show Source</div><br style=\"line-height:22px;\"/>");
+      $('pre.r', this).children('code').attr('class', 'folded');
+    }
+
+    // add button to output chunks
+    if ( $(this).hasClass('o') ) {
+      $('pre:not(.r)', this).has('code').prepend("<div class=\"showopt\">Show Output</div><br style=\"line-height:22px;\"/>");
+      $('pre:not(.r)', this).children('code:not(r)').addClass('folded');
+
+      // add button to plots
+      $(this).find('img').wrap('<pre class=\"plot\"></pre>');
+      $('pre.plot', this).prepend("<div class=\"showopt\">Show Plot</div><br style=\"line-height:22px;\"/>");
+      $('pre.plot', this).children('img').addClass('folded');
+
+    }
+  });
+
+  // hide all chunks when document is loaded
+  $('.folded').css('display', 'none')
+
+  // function to toggle the visibility
+  $('.showopt').click(function() {
+    var label = $(this).html();
+    if (label.indexOf("Show") >= 0) {
+      $(this).html(label.replace("Show", "Hide"));
+    } else {
+      $(this).html(label.replace("Hide", "Show"));
+    }
+    $(this).siblings('code, img').slideToggle('fast', 'swing');
+  });
+});
+```
+
+```{css, echo=FALSE}
+.showopt {
+  background-color: #004c93;
+  color: #FFFFFF; 
+  width: 100px;
+  height: 20px;
+  text-align: center;
+  vertical-align: middle !important;
+  float: right;
+  font-family: sans-serif;
+  border-radius: 8px;
+}
+
+.showopt:hover {
+    background-color: #dfe4f2;
+    color: #004c93;
+}
+
+pre.plot {
+  background-color: white !important;
+}
+```
+
+```{r setup, cache = F, echo=FALSE, include=FALSE}
+knitr::opts_chunk$set(error = TRUE)
+Sys.setenv("LANGUAGE"="EN")
+require(tidyverse)
+```
+
+# <span style="color:#FFA07A">__Introduction__</span>
+## scRNASeq analysis
+
+This is an introduction to analyzing single cell RNA-seq data (scRNAseq), emphasis on *introduction*.  It is primarily a confidence building excercise to gain experience with fundamental steps such as QC, normalization, dimensionality reduction, visualization, and sample merging.  We will primarily use the [Seurat package](https://satijalab.org/seurat/) from Rahul Satija's group as well as many general methods from the [tidyverse](https://www.tidyverse.org/) and the [clustree package](https://github.com/lazappi/clustree) from Luke Zappia.  There are many other excellent tools, both in R and python, but these cover the needs of our workshop, are widely used, and nicely maintained.
+
+scRNAseq differs from bulk RNAseq in at least three important ways.  First, **scRNAseq is sparse** (has many more zeroes). This arises from both biological (eg bursty gene expression) and technological (eg PCR drop-out) effects. Whatever the source, it changes the statistical models that are employed.  It also means that while we can confidently quantify a single gene in many cells, or a set of genes in one cell, we can't draw particularly strong conclusions about a single gene in a single cell.    The second difference is that **unsupervised analysis is central** since the individual cells don't come with any labels or annotations.  Of course unsupervised analysis of bulk RNAseq is also important, but it is *essential* in scRNAseq from the very beginning.  Finally, since the number of cells in a typical scRNAseq dataset (routinely many 10s of thousands) vastly outnumbers the number of samples in a typical bulk RNAseq experiment (often not exceeding hundreds), **nonlinear dimensionality reduction** is more important.
+
+For this workshop we will analyze 10X scRNAseq data from human colorectal cancer and matched normal tissue.  It was published by [Oliveira, MF, et al, 2025 Nat Genetics](https://www.nature.com/articles/s41588-025-02193-3) and is available in the NCBI GEO database under [accession id GSE280318](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE280318) and at the 10X Genomics website (https://www.10xgenomics.com/platforms/visium/product-family/dataset-human-crc).
+
+In this exercise we will analyse just a portion of the data from that study, specifically one sequencing lane each for the tumor and normal sample from patient 5.  If you don't have this already, make a folder called "GSE280311_P5CRC" with the GSM8594537_P2L1_P5CRC_BC3_count_filtered_feature_bc_matrix.h5 file from GEO. This is the cancer sample we will analyse.  Similarly, make sure you have a second folder called "GSE280311_P5NAT" with the GSM8594541_P3L1_P5NAT_BC3_count_filtered_feature_bc_matrix.h5 file.  This is the normal colon sample we will analyse.
+
+These files correspond to the output of the 10X Genomics software CellRanger which produces an initial matrix of genes by cells. 
+
+ 
+# <span style="color:#FFA07A">__Preprocessing__</span>
+
+##Load Packages
+```{r package, cache = F, eval=params$evalcodeblocks, echo=TRUE, message=FALSE,warning = FALSE}
+start <- Sys.time()
+# bundle of package for data science.  
+# If you don't have it installed, use install.packages("tidyverse") 
+library(tidyverse)
+# ggplot addon for publication quality plots.  
+# If you don't have it installed, use install.packages("cowplot") 
+library(cowplot)
+# multi-purpose tool for many single cell analysis steps. 
+# If you don't have it installed, follow instructions at 
+# https://satijalab.org/seurat/install.html
+library(Seurat)
+# visualization for cluster membership. 
+# If you don't have it installed, use install.packages("clustree")
+library(clustree)
+```
+
+## Creating Seurat Object
+
+A Seurat object is a data structure in R that is specifically designed for storing data from single cell experiments. It can notably store the expression matrix and various manipulations thereof (eg PCA, TSNE, UMAP) as well as metadata such as QC information and clustering results.
+We will initially read in the output of the CellRanger tool provided by 10X Genomics, which does base calling, de-multiplexing, alignment, and gene counts - producing a table of barcodes and counts per gene.
+
+```{r Seurat Object, cache = F, eval=T, echo=TRUE, message=FALSE, warning = FALSE}
+# Set random number generator seed for reproducibility
+# many of the algorithms we will use have stochastic components, especially UMAP and 
+# clustering, so setting the random number generator seed helps control reproducibility
+set.seed(123)
+
+# load in the droplet counts from CellRanger
+tumor1.data <- Read10X_h5(filename = 
+                            "GSE280311_P5CRC/GSM8594537_P2L1_P5CRC_BC3_count_filtered_feature_bc_matrix.h5")
+
+
+# How big is this count table?
+tumor1.data %>% dim()
+
+#How sparse is this data?
+tumor1.data %>% head(50)
+
+# Create Seurat Object
+# Filtering out genes observed in fewer than 3 cells and cells with fewer than 200 genes.
+# Those filtering steps are not essential, feel free to use different cutoffs 
+# or ignore them entirely at this stage.
+tumor1 <- CreateSeuratObject(counts = tumor1.data, project="tumor1",
+                             min.cells=3,min.features=200)
+
+# What is the size of our Seurat object?
+# How many genes and cells were removed from original table?
+tumor1
+```
+
+# <span style="color:#FFA07A">__Quality Control__</span>
+
+Now that we have the data loaded, the next step is to perform some basic quality control steps.  In addition to the number of genes per cell and number of UMI per cell, we will also look at the percentage mitochondrial reads per cell. A common problem with making single cell suspensions (necessary for all droplet based technologies) is rupture of the outer membrance and loss of cytoplasmic mRNA to diffusion or degradation. Since mitochrondial mRNA are "doubly protected" by the mitochondrial membrane, they are less likely to be lost. Therefore, droplets/cells with high percentage mitochondrial RNA and low counts for nuclear encoded genes are likely to be very damaged.
+
+
+```{r QC, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# The percentage mitochondrial reads is not automatically calculated by Cell Ranger 
+# so first we have to do this.
+tumor1[["percent.mt"]] <- PercentageFeatureSet(tumor1, pattern="^MT-")
+
+# Now lets looks at some common QC metrics
+# Note that "Feature" means "gene" and "Count" means "UMI" in this context
+VlnPlot(tumor1, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol=3)
+
+# One dimensional violin plots are often difficult to interpret the entire 
+# distribution so let's try some histograms.  
+# This is also a demonstration of how to make plots without using Seurat's 
+# visualization commands
+
+tumor1.qc <- FetchData(tumor1, vars=c("nFeature_RNA","nCount_RNA","percent.mt"))
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=nCount_RNA),bins=100)
+# We see very clearly that there is a wide range.  Most cells have fewer than 10000 
+# UMIs but this ranges to over 150000
+
+# Let's zoom in to see the limits of the spectrum better
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=nCount_RNA),bins=100)+ylim(0,100)
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=nCount_RNA),bins=100)+xlim(0,2500)
+
+# Now let's look at the number of genes per cell
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=nFeature_RNA), bins=200)
+# Again there is a large range.  Most cells have non-zero values for between 200 (the 
+# lower limit we set creating the SeuratObject) and 1500 genes but the highest are 
+# near 10000
+
+# And how about the percentage mitochondrial reads?
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=percent.mt), bins=100)
+tumor1.qc %>% ggplot() + geom_histogram(aes(x=percent.mt), bins=100) + xlim(0,10)
+# It looks like there is some bimodal structure here, with one peak around 1% and 
+# another around 3.5-4%. Again, the range is large with some getting close to 40%
+
+# Sometimes it can be useful to look at the ranked values too.
+# Here note the log scale for the vertical axes and that CellRanger has already 
+# made an effort to remove empty droplets
+tumor1.qc %>% dplyr::mutate(rank_nCount_RNA = dense_rank(nCount_RNA)) %>% 
+  ggplot() + geom_point(aes(x=rank_nCount_RNA, y=nCount_RNA))+scale_y_log10()
+
+# It is often more useful to look at multiple QC metrics together instead of 
+# individually. Lets try some simple 2D scatter plots
+FeatureScatter(tumor1, feature1="nCount_RNA", feature2="percent.mt")
+FeatureScatter(tumor1, feature1="nCount_RNA", feature2="nFeature_RNA")
+
+# Again, we don't have to just use the Seurat plotting tools
+tumor1.qc %>% ggplot() + geom_point(aes(nCount_RNA, percent.mt)) + 
+  geom_hline(yintercept = 10, linetype = "dashed", color="red" )
+
+# Let's look on log/log axes
+tumor1.qc %>% ggplot() + geom_point(aes(nCount_RNA, percent.mt)) + 
+  scale_x_log10() + scale_y_log10()
+
+# We get a warning message about the log transformation generating infinite values 
+# That must mean there are cells with either percent.mt == 0 or nCount_RNA == 0
+# Let's check
+tumor1.qc %>% filter(nCount_RNA == 0) %>% nrow()
+tumor1.qc %>% filter(percent.mt == 0) %>% nrow()
+
+# So all cells have nCount_RNA > 0 but 86 cells have percent.mt == 0
+# Let's add a small "pseudocount" (lower than the lowest non-zero value in our data) 
+# to be able to visualize them
+tumor1.qc %>% ggplot() + geom_point(aes(nCount_RNA, percent.mt+0.01)) + 
+  scale_x_log10() + scale_y_log10()
+
+# There are so many points plotted on top of each other it is hard to see
+# what the underlying densities are, adding contours can help
+tumor1.qc %>% ggplot(aes(log10(nCount_RNA), log10(percent.mt+0.001))) + 
+  geom_point() + geom_density_2d() + 
+  geom_hline(yintercept = log10(10), linetype="dashed",color="red")
+
+tumor1.qc %>% ggplot() + geom_point(aes(nCount_RNA, nFeature_RNA)) + 
+  scale_x_log10() + scale_y_log10()
+
+# Most of this QC looks quite nice.  We do see at least two different  
+# subpopulations of cells by these QC metrics but it's not clear if that's biological or
+# technical. For now let's just remove cells with over 10% mitochondrial reads. 
+# These are likely signs of ex-vivo damage during sample 
+# handling and library generation
+tumor1 %>% dim()
+tumor1 <- subset(tumor1, subset = percent.mt < 10)
+tumor1 %>% dim()
+
+# We filtered out roughly 70 cells and are left with almost 6.5k cells 
+# of high quality
+
+```
+
+# <span style="color:#FFA07A">__Identify variable genes__</span>
+To get a feel for the patterns of gene expression change across cells, let's start exploring some visualizations
+
+```{r FindVariableGenes, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# The first step is to identify the most variable genes across the dataset.
+# Genes that don't vary across cells probably won't contribute much to downstream 
+# analyses, so we will focus on the top 2000 most variable genes here.
+# First we will apply a variance stablizing transformation (vst) to model the 
+# mean/variance relationship
+tumor1 <- FindVariableFeatures(tumor1, selection.method = "vst", nfeatures = 2000)
+
+# Let's see the names of the most highly variable genes now
+top10 <- head(VariableFeatures(tumor1), 10)
+top10
+
+# Now let's plot the variance (after vst) versus the mean of expression for each gene, 
+# coloring the top 2000 and labeling the top 10
+plot1 <- VariableFeaturePlot(tumor1)
+LabelPoints(plot=plot1, points = top10, repel=T, xnudge=0, ynudge=0) + 
+  theme(legend.position="none")
+# since the labeling isn't clean, let's try without
+VariableFeaturePlot(tumor1) + theme(legend.position="none")
+```
+
+# <span style="color:#FFA07A">__Scaling gene expression__</span>
+
+The next step is to normalize the data to account for the cell-to-cell variation in total sequencing depth. From years of experience in the field we know that for a mix of "biological" and "technical" reasons there is huge cell-to-cell variation in total reads that is generally not of interest but which will dominate the analysis if we don't account for it somehow.
+
+To address this, we'll take a common and straightforward approach of dividing the counts for each gene by the total UMI for that cell and then take a log transformation.  In truth, we will also multiply by a scaling factor of 10,000 before the log transformation. That is arbitrary and not particularly important but is common practice.
+
+```{r Scale, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+tumor1 <- NormalizeData(tumor1, normalization.method = "LogNormalize", 
+                         scale.factor=10000)
+
+# The next step is to scale the expression of each gene to have an average expression 
+# over cells of 0 and a variance of 1.  This type of transformation is commonly 
+# applied in many big data domains to allow feautures (eg genes) with different 
+# magnitudes (eg expression levels) to contribute equally to downstream analyses.  
+# In Seurat, the results of this transformation don't overwrite the unscaled expression 
+# values, instead they are stored in sampleA[["RNA"]]@scale.data
+
+# By default only the highly variable genes are scaled, but we can override that
+# and scale all genes
+all.genes <- rownames(tumor1)
+tumor1 <- ScaleData(tumor1, features = all.genes)
+
+
+# perform PCA
+tumor1 <- RunPCA(tumor1, features = VariableFeatures(tumor1))
+DimPlot(tumor1, reduction="pca")
+# If our normalization didn't work we should see that total UMI is dominating 
+# the variation between cells.  Let's check if the total UMI is correlated 
+# with PC1
+FeaturePlot(tumor1, features=c("nCount_RNA"))
+FeatureScatter(tumor1, feature1 = "PC_1", feature2 = "nCount_RNA")
+# Looks like there might still be some association of PC1 with total UMI, but 
+# it's only for a small fraction of cells. A more sophistacted method than LogNormalize 
+# may have done better but let's proceed.
+
+DimHeatmap(tumor1, dims = 1, cells = 500, balanced=T)
+# PC1 is definitely balancing the relative expression of different genes.
+
+DimHeatmap(tumor1, dims = 1:5, cells = 500, balanced=T)
+```
+
+# <span style="color:#FFA07A">__Pearson Residuals Normalization__</span>
+The above normalization approach, of dividing by the total reads per cell and taking a log, is very straightforward and powerful.  However, it can sometimes still leave significant effects driven by variations in sequencing depth.  For example, in this dataset we see that there still remains a small population where PC1 is (negatively) correlated with total counts.  The basic issue is that 0s are still 0s after dividing by total read count, log(0) is negative infinity, and there are lots of 0s in single cell data !  An alternative approach for normalizing the data is to directly model the counts with eg a negative binomial distribution and use the "residuals" (differences between actual values and the best fit curve) as a measure of variability.  In Seurat this is implemented with the SCTransform command, which replaces the FindVariableFeatures(), ScaleData(), and NormalizeData().  More details on the approach can be found in [C Hafemeister and R Satija, Genome Biology 2019](https://genomebiology.biomedcentral.com/articles/10.1186/s13059-019-1874-1).
+
+
+# <span style="color:#FFA07A">__UMAP__</span>
+
+PCA has both the bug and the feature that it is a linear transformation.  That's a *feature* in so far as it is easily interpretable/meaningful.  It's a *bug* however because it is limiting for visualization.  Uniform Manifold Approximation and Projection (UMAP) is a relatively recently developed nonlinear approach that has gained widespread use in the single cell community. Let's check it out.
+
+While we can calculate UMAP using the full original dimensional space, it can be useful to do some initial dimensionality reduction via PCA.  This will both speed up our calculations and, hopefully, remove noise from the distance metrics.
+
+```{r UMAP, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+
+# To use PCA for dimensionality reduction we have to choose how many principal 
+# components to use.
+# Since PCA is linear and orthogonal, the PC values are straightforward to interpret 
+# as explaining a fraction of the total variation across the data.
+# Let's look at the top PCs.
+ElbowPlot(tumor1)
+
+# By default we see the top 20 but we can ask for more if we like.
+ElbowPlot(tumor1, ndims=50)
+# Note that the previous RunPCA only calculated the top 50.  If we want to look 
+# at more principal component values, we have to calculate them first.  We could go 
+# back and re-run the PCA but for the sake of time let's just use the top 50
+
+# While there's no clear cutoff (there rarely is), it doesn't look like all top 
+# 50 will be essential.  Our calculations will of course be quickest if we only 
+# use 2 PCs, let's see what effect that has.
+tumor1 <- RunUMAP(tumor1, dims=1:2, verbose=F)
+DimPlot(tumor1, label=T) + NoLegend()
+# That seems suspicious.  It doesn't at all match our expectations about gene expression 
+# profiles of colon cancer and microenvironment subsets should look like.  Let's see if 
+# it is a robust pattern, of if it changes a lot when we add just one more PC.
+
+tumor1 <- RunUMAP(tumor1, dims=1:3, verbose=F)
+DimPlot(tumor1, label=T) + NoLegend()
+
+# Indeed, it changed quite a bit!  It still doesn't really match what we might expect 
+# for colon cancer.  Furthermore, the plot of PC values above doesn't plateau until 
+# somewhere in the 10-20 range.  Let's use the top 15.
+
+tumor1 <- RunUMAP(tumor1, dims=1:15, verbose=F)
+DimPlot(tumor1, label=T) + NoLegend()
+# This is looking a bit more interesting.  First let's make sure none of the structure
+# is driven by QC artifacts.
+
+FeaturePlot(tumor1, features=c("percent.mt"))
+FeaturePlot(tumor1, features=c("nCount_RNA"))
+# This looks good.  It does not seem like either percent mitochondrial reads or the 
+# total UMI per cell is dominating any of the structure we see in the UMAP.
+
+# While we're exploring, let's see about the top PCs.  While both UMAP and PCA are in 
+# some sense trying to find natural variations in the data, they are very different 
+# calculations in detail and we should not assume they are (or are not) related.
+FeaturePlot(tumor1, features=c("PC_1"))
+# PC1 seems to be high in most cells and mostly showing a gradient across the cluster
+# on the left
+FeaturePlot(tumor1, features=c("PC_2"))
+# PC2 instead seems to mostly show a gradient amongst the cells in the middle
+
+# Now let's look at some individual genes.
+# For an unsupervised approach we could start with some of the most variable genes
+top10
+FeaturePlot(tumor1, features=top10[1:4], ncol=2)
+FeaturePlot(tumor1, features=top10[5:8], ncol=2)
+FeaturePlot(tumor1, features=top10[9:10], ncol=2)
+
+# We can also look at genes that just interest us a priori and which we think might be 
+# high in particular PBMC subpopulations
+FeaturePlot(tumor1, features=c("PTPRC"))
+FeaturePlot(tumor1, features=c("FAP"))
+FeaturePlot(tumor1, features=c("EPCAM"))
+FeaturePlot(tumor1, features=c("CD3E"))
+FeaturePlot(tumor1, features=c("CD14"))
+FeaturePlot(tumor1, features=c("MS4A1"))
+```
+
+# <span style="color:#FFA07A">__Clustering__</span>
+
+Now let's do some formal clustering of this data. While many different clustering algorithms can be used, we will use the nearest-neighbor graph representation of this data and the Louvain algorithm to identify clusters/communities within the graph.  Since this framework only leverages distance metrics to the nearest neighbors it is relatively robust to the curse of dimensionality compared to other clustering algorithms.
+
+```{r clustering, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# We'll calculate distances in the first 15 dimensions, since that's also what we 
+# chose for the UMAP.
+tumor1 <- FindNeighbors(tumor1, dims=1:15)
+tumor1 <- FindClusters(tumor1)
+
+# Now we will visualize cluster membership in the UMAP space.
+DimPlot(tumor1, reduction="umap")
+
+# Almost all clustering algorithms have some sort of free parameter that controls 
+# how many clusters are identified.
+# In the Louvain algorithm we have the *resolution* which, holding all other 
+# parameters (such as the dimensions, the number of nearest neighbors, etc) constant, 
+# controls the number of clusters.  Low (high) values for resultion give low (high) 
+# numbers of clusters.  Let's explore this. 
+tumor1 <- FindClusters(tumor1, resolution=0.05)
+DimPlot(tumor1)
+tumor1 <- FindClusters(tumor1, resolution=10)
+DimPlot(tumor1)
+
+# It can be useful to see how clusters corresponding to one value of *resolution* 
+# correspond to those from another *resolution*.  The clustree package does a nice 
+# job of visualizing this over the clusterings we have already performed.
+head(tumor1[[]])
+clustree(tumor1,prefix="RNA_snn_res.")
+
+tumor1 <- FindClusters(tumor1, resolution=seq(0.05, 0.8, by=0.05))
+clustree(tumor1,prefix="RNA_snn_res.")
+
+# 1 clusters seems way too few, but to initially explore a dataset we also don't want 
+# too many.  Let's look at the lower resolutions that gave us not many clusters
+tumor1 <- FindClusters(tumor1,resolution=0.1)
+DimPlot(tumor1)
+tumor1 <- FindClusters(tumor1,resolution=0.05)
+DimPlot(tumor1)
+
+# for the sake of time let's work with the 4 cluster resolution. In a real project 
+# of course you would explore multiple resolutions to see what makes sense biologically,
+# what can be validated, and what shows interesting changes eg upon treatment or between
+# time points
+# Here is how we can identify marker genes for cluster 0
+cluster0.markers <- FindMarkers(tumor1, ident.1=0, min.pct=0.25)
+head(cluster0.markers)
+FeaturePlot(tumor1,features="CEACAM5")
+FeaturePlot(tumor1,features="EPCAM")
+FeaturePlot(tumor1,features="PHGR1")
+
+# So cluster 0 seems to be epithelial, possibly malignant, cells
+# Now let's look at cluster 1
+cluster1.markers <- FindMarkers(tumor1, ident.1=1, min.pct=0.25)
+head(cluster1.markers)
+# Wait, that's may of the same genes !?  That's because we just asked for most
+# differentially expressed genes, not necessarily over expressed in this cluster.
+# This is shown by the fact that all the avg_log2FC are negative
+# Sometimes we just want over expressed genes, which is easy to filter for.
+cluster1.markers <- FindMarkers(tumor1, ident.1=1, min.pct=0.25,only.pos=T)
+head(cluster1.markers, 10)
+FeaturePlot(tumor1, features=c("CXCR4"))
+FeaturePlot(tumor1, features=c("SMAP2"))
+
+# It's always good to try multiple different visualizations. 
+VlnPlot(tumor1, features=c("CEACAM5", "EPCAM", "CXCR4", "SMAP2"))
+tumor1 %>% FetchData(vars=c("CEACAM5", "seurat_clusters")) %>% 
+  ggplot() + geom_histogram(aes(x=CEACAM5),bins=100) + 
+  facet_grid(. ~ seurat_clusters)
+
+# Now let's find over-expressed marker genes for all clusters.
+tumor1.markers <- FindAllMarkers(tumor1, only.pos=T, min.pct=0.25, 
+                                  logfc.threshold = 0.25)
+topMarkers <- tumor1.markers %>% group_by(cluster) %>% 
+  top_n(n=10, wt=avg_log2FC)
+DoHeatmap(tumor1, features = topMarkers$gene) + NoLegend()
+
+# Let's look more carefully at the differences between clusters 3 and 2
+# and whether they match any biology we already know and 
+# might expect to see in this dataset.
+cluster3vs2 <- FindMarkers(tumor1, ident.1 = 3, ident.2 = 2)
+head(cluster3vs2,20)
+FeaturePlot(tumor1, features=c("MKI67"))
+# Note that MKI67 is also expressed in the cells of cluster 0.  We had 
+# ignored them when looking for differentially expressed genes between clusters
+# 3 and 2 so this should not be surprising.
+
+
+
+```
+
+# <span style="color:#FFA07A">__Sample Merging__</span>
+
+The final part of our workshop will be to explore merging different samples.  We will do this by loading another dataset from the same paper.  This time let's used the matched 
+normal tissue from the same patient.  For speed we'll again just use one lane of the
+sequencing that was done.  This is in the GSE280311_P5NAT folder you should already have.
+
+
+```{r Integrating, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# Now lets load the second data set
+# We will do the same QC, normalization, scaling, etc as with sample A.
+healthy1.data <- Read10X_h5(filename = "GSE280311_P5NAT/GSM8594541_P3L1_P5NAT_BC3_count_filtered_feature_bc_matrix.h5")
+healthy1 <- CreateSeuratObject(counts = healthy1.data, project="healthy1", 
+                             min.cells=3, min.features=200)
+
+healthy1[["percent.mt"]] <- PercentageFeatureSet(healthy1, pattern="^MT-")
+VlnPlot(healthy1, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol=3)
+FeatureScatter(healthy1, feature1="nCount_RNA",feature2="percent.mt")
+FeatureScatter(healthy1, feature1="nCount_RNA", feature2="nFeature_RNA")
+
+# Let's apply the same percent mitochondrial filter as for tumor1
+healthy1 <- subset(healthy1, subset = percent.mt < 10)
+
+# First we will merge the two samples together but not perform any 
+# computational integration (eg batch correction)
+tnMrg <- merge(tumor1, healthy1, add.cell.ids=c("tumor1","healthy1"), 
+                    project="CRCptnt5")
+tnMrg
+table(tnMrg$orig.ident)
+VlnPlot(tnMrg, features=c("nFeature_RNA","nCount_RNA","percent.mt"), ncol=3, 
+        group.by = "orig.ident")
+
+tnMrgNorm <- FindVariableFeatures(tnMrg, selection.method = "vst", 
+                                       nfeatures = 2000)
+tnMrgNorm <- NormalizeData(tnMrgNorm, normalization.method = "LogNormalize", 
+                                scale.factor=10000)
+tnMrgNorm <- ScaleData(tnMrgNorm, features = all.genes)
+tnMrgNorm <- RunPCA(tnMrgNorm, verbose=F)
+DimPlot(tnMrgNorm, reduction = "pca", group.by = "orig.ident")
+# We see that the two samples vary in similar directions in gene expression 
+# space but don't perfectly overlap.
+tnMrgNorm <- RunUMAP(tnMrgNorm, dims=1:20, verbose=F)
+DimPlot(tnMrgNorm, reduction = "umap", group.by="orig.ident")
+FeaturePlot(tnMrgNorm, features=c("CEACAM5", "PTPRC"))
+# The same is apparent in the nonlinear UMAP.  We are definitely identifying 
+# similar populations in these two samples but there are some systematic 
+# differences too.  Note that this is tumor compared to healthy.
+# We shouldn't expect a complete overlap, the malignant cells should be unique 
+# to the tumor and even immune populations, fibroblasts, etc may be in different
+# proportions and different activation/differentiation states
+
+# But let's try integrating nonetheless
+# As one particular approach for integration, we will use the Seurat 
+# approach of CCA+MNN
+tnList <- SplitObject(tnMrg, split.by = "orig.ident")
+tnList <- lapply(X = tnList, FUN = function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method="vst", nfeatures=2000)
+})
+# As for any MNN approach we first have to identify "anchors" in the datasets
+tn.anchors <- FindIntegrationAnchors(object.list = tnList, dims=1:20)
+# Next we adjust the gene expression profiles to maximize the overlap
+tn.combined <- IntegrateData(anchorset=tn.anchors, dims=1:20)
+DefaultAssay(tn.combined) <- "integrated"
+tn.combined <- ScaleData(tn.combined, verbose=F)
+tn.combined <- RunPCA(tn.combined, npcs=20, verbose=F)
+# Let's take a look at some visualizations to quickly gauge how well integrated 
+# the two samples are now.
+DimPlot(tn.combined, reduction="pca", group.by="orig.ident")
+tn.combined <- RunUMAP(tn.combined, dims=1:20, verbose=F)
+DimPlot(tn.combined, reduction="umap", group.by="orig.ident")
+FeaturePlot(tn.combined, features=c("CEACAM5", "PTPRC"))
+# These two dimensional PCA and UMAP plots show much stronger overlap 
+# between the two samples now. Note this may be "over-integrated" - the 
+# computer may have removed true biological variation between the tissues
+# you should investigate carefully and perhaps try other integration techniques
+
+end <- Sys.time()
+
+end - start
+```
+
+That's the end of our workshop.  I hope you found it valuable and feel more comfortable analyzing your own data now!
+
+<div class="fold o">
+```{r,echo=T}
+sessionInfo()
+```
+</div>
+
